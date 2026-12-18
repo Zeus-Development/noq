@@ -12,6 +12,7 @@ use core::{
 use crate::{
     ConnectionId, Duration, INITIAL_MTU, Instant, MAX_UDP_PAYLOAD, Side, VarInt,
     VarIntBoundsExceeded, address_discovery, congestion, connection::qlog::QlogSink,
+    n0_nat_traversal,
 };
 #[cfg(feature = "qlog")]
 use crate::{QlogFactory, QlogFileFactory};
@@ -71,6 +72,7 @@ pub struct TransportConfig {
     pub(crate) default_path_keep_alive_interval: Option<Duration>,
 
     pub(crate) max_remote_nat_traversal_addresses: Option<NonZeroU8>,
+    pub(crate) nat_traversal_limits: n0_nat_traversal::Limits,
     pub(crate) server_handshake_migration: bool,
 
     #[cfg(feature = "qlog")]
@@ -490,6 +492,31 @@ impl TransportConfig {
         self
     }
 
+    /// Sets the screen of the addresses n0's nat traversal may probe
+    ///
+    /// As the client, it screens the server's advertised addresses (ADD_ADDRESS); as the
+    /// server, the addresses the client asks it to probe (REACH_OUT). A refused address is
+    /// never stored or probed. `None`, the default, allows every address.
+    pub fn nat_traversal_address_filter(
+        &mut self,
+        filter: Option<n0_nat_traversal::AddressFilter>,
+    ) -> &mut Self {
+        self.nat_traversal_limits.filter = filter;
+        self
+    }
+
+    /// Sets the least time between two nat traversal rounds on a connection
+    ///
+    /// Two rounds may start at once, then one per interval, on either side: a client's
+    /// `initiate_nat_traversal_round` fails with `TooSoon`, and a server ignores REACH_OUT
+    /// frames that would start a round early. With an interval, an address the server
+    /// advertises mid-round joins the next round, so neither peer can re-arm probes at the
+    /// rate of its own frames. `None`, the default, sets no limit.
+    pub fn nat_traversal_round_interval(&mut self, interval: Option<Duration>) -> &mut Self {
+        self.nat_traversal_limits.round_interval = interval;
+        self
+    }
+
     /// Sets whether the server is allowed to migrate once during the handshake.
     ///
     /// **Enabling this is not RFC9000 compliant.**
@@ -627,6 +654,7 @@ impl Default for TransportConfig {
 
             // nat traversal disabled by default
             max_remote_nat_traversal_addresses: None,
+            nat_traversal_limits: Default::default(),
             server_handshake_migration: false,
 
             #[cfg(feature = "qlog")]
@@ -671,6 +699,7 @@ impl fmt::Debug for TransportConfig {
             default_path_max_idle_timeout,
             default_path_keep_alive_interval,
             max_remote_nat_traversal_addresses,
+            nat_traversal_limits,
             server_handshake_migration,
             #[cfg(feature = "qlog")]
             qlog_factory,
@@ -724,6 +753,7 @@ impl fmt::Debug for TransportConfig {
                 "max_remote_nat_traversal_addresses",
                 max_remote_nat_traversal_addresses,
             )
+            .field("nat_traversal_limits", nat_traversal_limits)
             .field("server_handshake_migration", server_handshake_migration);
         #[cfg(feature = "qlog")]
         s.field("qlog_factory", &qlog_factory.is_some());
