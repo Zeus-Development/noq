@@ -5517,7 +5517,7 @@ impl Connection {
 
                     let round_before = server_state.current_round();
 
-                    if let Err(err) = server_state.handle_reach_out(reach_out, ipv6) {
+                    if let Err(err) = server_state.handle_reach_out(reach_out, ipv6, now) {
                         return Err(TransportError::PROTOCOL_VIOLATION(format!(
                             "Nat traversal(REACH_OUT): {err}"
                         )));
@@ -6715,6 +6715,7 @@ impl Connection {
                     max_remote_addresses,
                     max_local_addresses,
                     self.side(),
+                    self.config.nat_traversal_limits.clone(),
                 );
                 debug!(
                     %max_remote_addresses, %max_local_addresses,
@@ -7171,7 +7172,7 @@ impl Connection {
         let ipv6 = self.is_ipv6();
         let client_state = self.n0_nat_traversal.client_side_mut()?;
         let (mut reach_out_frames, probed_addrs) =
-            client_state.initiate_nat_traversal_round(ipv6)?;
+            client_state.initiate_nat_traversal_round(ipv6, now)?;
         if let Some(delay) = self.n0_nat_traversal.retry_delay(self.config.initial_rtt) {
             self.timers.set(
                 Timer::Conn(ConnTimer::NatTraversalProbeRetry),

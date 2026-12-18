@@ -4,6 +4,7 @@ use std::{
     collections::hash_map::Entry,
     fmt::Display,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -11,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use crate::{
-    FourTuple, Side, VarInt,
+    FourTuple, Instant, Side, VarInt,
     connection::spaces::PendingReachOutFrames,
     frame::{AddAddress, ReachOut, RemoveAddress},
 };
@@ -30,6 +31,66 @@ use crate::{
 /// See [`State::retry_delay`] for the capped exponential backoff used. With this we send
 /// probes for up to 4s by default.
 pub(crate) const MAX_NAT_PROBE_ATTEMPTS: u8 = 9;
+
+/// Screens the addresses NAT traversal may probe: it returns `true` to allow one.
+///
+/// It sees each address in canonical form (an IPv4-mapped IPv6 address as IPv4). On the
+/// client it screens the addresses the server advertises in ADD_ADDRESS frames; on the
+/// server, the addresses the client names in REACH_OUT frames. A refused address is never
+/// stored or probed. See [`crate::TransportConfig::nat_traversal_address_filter`].
+pub type AddressFilter = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
+/// How many NAT traversal rounds may start at once before the interval applies.
+const ROUND_BURST: u32 = 2;
+
+/// The local limits on NAT traversal, from [`crate::TransportConfig`].
+#[derive(Clone, Default)]
+pub(crate) struct Limits {
+    /// Screens the addresses to probe; `None` allows all.
+    pub(crate) filter: Option<AddressFilter>,
+    /// The least time between rounds, after a burst of [`ROUND_BURST`]; `None` for no limit.
+    pub(crate) round_interval: Option<Duration>,
+}
+
+impl Limits {
+    fn allows(&self, address: CanonicalIpPort) -> bool {
+        self.filter
+            .as_ref()
+            .is_none_or(|filter| filter(address.as_canonical_addr()))
+    }
+}
+
+impl std::fmt::Debug for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Limits")
+            .field("filter", &self.filter.is_some())
+            .field("round_interval", &self.round_interval)
+            .finish()
+    }
+}
+
+/// Paces the start of rounds: [`ROUND_BURST`] at once, then one per interval.
+///
+/// A generic cell rate algorithm: `next` is when the bucket would be empty again.
+#[derive(Debug, Default)]
+struct RoundPacer {
+    next: Option<Instant>,
+}
+
+impl RoundPacer {
+    /// Whether a round may start at `now`; if so, counts it.
+    fn admit(&mut self, interval: Option<Duration>, now: Instant) -> bool {
+        let Some(interval) = interval else {
+            return true;
+        };
+        let next = self.next.map_or(now, |next| next.max(now));
+        if next > now + interval * (ROUND_BURST - 1) {
+            return false;
+        }
+        self.next = Some(next + interval);
+        true
+    }
+}
 
 /// An IP & port.
 ///
@@ -130,6 +191,9 @@ pub enum Error {
     /// Attempted to initiate NAT traversal on a closed, or closing connection.
     #[error("The connection is already closed")]
     Closed,
+    /// A new round would start sooner than the configured round interval allows.
+    #[error("A NAT traversal round started too recently")]
+    TooSoon,
 }
 
 /// Event emitted when the client receives ADD_ADDRESS or REMOVE_ADDRESS frames.
@@ -151,15 +215,22 @@ pub(crate) enum State {
 }
 
 impl State {
-    pub(crate) fn new(max_remote_addresses: u8, max_local_addresses: u8, side: Side) -> Self {
+    pub(crate) fn new(
+        max_remote_addresses: u8,
+        max_local_addresses: u8,
+        side: Side,
+        limits: Limits,
+    ) -> Self {
         match side {
             Side::Client => Self::ClientSide(ClientState::new(
                 max_remote_addresses.into(),
                 max_local_addresses.into(),
+                limits,
             )),
             Side::Server => Self::ServerSide(ServerState::new(
                 max_remote_addresses.into(),
                 max_local_addresses.into(),
+                limits,
             )),
         }
     }
@@ -398,10 +469,14 @@ pub(crate) struct ClientState {
     /// MAX_PATH_ID.
     // TODO(flub): perhaps there should be a time-limit on these?
     paths_to_be_opened: Vec<FourTuple>,
+    /// The local screen of remote addresses and the round interval.
+    limits: Limits,
+    /// Paces the rounds this client starts.
+    pacer: RoundPacer,
 }
 
 impl ClientState {
-    fn new(max_remote_addresses: usize, max_local_addresses: usize) -> Self {
+    fn new(max_remote_addresses: usize, max_local_addresses: usize, limits: Limits) -> Self {
         Self {
             max_remote_addresses,
             max_local_addresses,
@@ -412,6 +487,8 @@ impl ClientState {
             sent_challenges: Default::default(),
             pending_probes: Default::default(),
             paths_to_be_opened: Default::default(),
+            limits,
+            pacer: Default::default(),
         }
     }
 
@@ -456,9 +533,13 @@ impl ClientState {
     pub(crate) fn initiate_nat_traversal_round(
         &mut self,
         ipv6: bool,
+        now: Instant,
     ) -> Result<(PendingReachOutFrames, Vec<SocketAddr>), Error> {
         if self.local_addresses.is_empty() {
             return Err(Error::NotEnoughAddresses);
+        }
+        if !self.pacer.admit(self.limits.round_interval, now) {
+            return Err(Error::TooSoon);
         }
 
         self.round = self.round.saturating_add(1u8);
@@ -559,19 +640,31 @@ impl ClientState {
     ) -> Result<Option<SocketAddr>, Error> {
         let AddAddress { seq_no, ip, port } = add_addr;
         let address = CanonicalIpPort::from((ip, port));
+        if !self.limits.allows(address) {
+            // A refused address replaces any held under its id: it is never probed.
+            trace!(%address, "NAT candidate refused by the address filter");
+            self.remote_addresses.remove(&seq_no);
+            return Ok(None);
+        }
+        // With a round interval, an address joins the next round, not the current one, so
+        // a server cannot re-arm probes at the rate of its own frames.
+        let attempts = match self.limits.round_interval {
+            Some(_) => 0,
+            None => MAX_NAT_PROBE_ATTEMPTS,
+        };
         let allow_new = self.remote_addresses.len() < self.max_remote_addresses;
         match self.remote_addresses.entry(seq_no) {
             Entry::Occupied(mut occupied_entry) => {
                 let is_update = occupied_entry.get().0 != address;
                 if is_update {
-                    occupied_entry.insert((address, ProbeState::Active(MAX_NAT_PROBE_ATTEMPTS)));
+                    occupied_entry.insert((address, ProbeState::Active(attempts)));
                 }
                 // The value might be different. This should not happen, but we assume that the new
                 // address is more recent than the previous, and thus worth updating
                 Ok(is_update.then_some(address.as_canonical_addr()))
             }
             Entry::Vacant(vacant_entry) if allow_new => {
-                vacant_entry.insert((address, ProbeState::Active(MAX_NAT_PROBE_ATTEMPTS)));
+                vacant_entry.insert((address, ProbeState::Active(attempts)));
                 Ok(Some(address.as_canonical_addr()))
             }
             _ => Err(Error::TooManyAddresses),
@@ -736,10 +829,14 @@ pub(crate) struct ServerState {
     ///
     /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
     pending_probes: FxHashSet<IpPort>,
+    /// The local screen of REACH_OUT addresses and the round interval.
+    limits: Limits,
+    /// Paces the rounds the client may start here.
+    pacer: RoundPacer,
 }
 
 impl ServerState {
-    fn new(max_remote_addresses: usize, max_local_addresses: usize) -> Self {
+    fn new(max_remote_addresses: usize, max_local_addresses: usize, limits: Limits) -> Self {
         Self {
             max_remote_addresses,
             max_local_addresses,
@@ -750,6 +847,8 @@ impl ServerState {
             remotes: Default::default(),
             sent_challenges: Default::default(),
             pending_probes: Default::default(),
+            limits,
+            pacer: Default::default(),
         }
     }
 
@@ -785,16 +884,25 @@ impl ServerState {
     /// This might ignore the reach out frame if it belongs to an older round or if the
     /// frame contains an IPv6 address while the local socket is IPv4-only.
     ///
+    /// It also ignores an address the address filter refuses, and a frame that would start
+    /// a new round sooner than the round interval allows.
+    ///
     /// If a new round was started, the `NatTraversalProbeRetry` timer needs to be reset.
     pub(crate) fn handle_reach_out(
         &mut self,
         reach_out: ReachOut,
         ipv6: bool,
+        now: Instant,
     ) -> Result<(), Error> {
         let ReachOut { round, ip, port } = reach_out;
 
         if round < self.round {
             trace!(current_round=%self.round, "ignoring REACH_OUT for previous round");
+            return Ok(());
+        }
+        let address = CanonicalIpPort::from((ip, port));
+        if !self.limits.allows(address) {
+            trace!(%address, "ignoring REACH_OUT refused by the address filter");
             return Ok(());
         }
         let Some(ip) = map_to_local_socket_family(ip, ipv6) else {
@@ -803,6 +911,10 @@ impl ServerState {
         };
 
         if round > self.round {
+            if !self.pacer.admit(self.limits.round_interval, now) {
+                trace!(%round, "ignoring REACH_OUT: a round started too recently");
+                return Ok(());
+            }
             self.round = round;
             self.attempt = 0;
             self.remotes.clear();
@@ -897,7 +1009,7 @@ mod tests {
 
     #[test]
     fn test_basic_server_state() {
-        let mut state = ServerState::new(2, 2);
+        let mut state = ServerState::new(2, 2, Limits::default());
 
         state
             .handle_reach_out(
@@ -907,6 +1019,7 @@ mod tests {
                     port: 1,
                 },
                 true,
+                Instant::now(),
             )
             .unwrap();
 
@@ -918,6 +1031,7 @@ mod tests {
                     port: 2,
                 },
                 true,
+                Instant::now(),
             )
             .unwrap();
 
@@ -991,7 +1105,7 @@ mod tests {
         let remote = SocketAddr::from(("::2".parse::<IpAddr>()?, 2));
         let remote_ipp = (remote.ip(), remote.port());
 
-        let mut nat = State::new(8, 8, Side::Server);
+        let mut nat = State::new(8, 8, Side::Server, Limits::default());
 
         nat.server_side_mut()?.handle_reach_out(
             ReachOut {
@@ -1000,6 +1114,7 @@ mod tests {
                 port: remote.port(),
             },
             ipv6,
+            Instant::now(),
         )?;
 
         let challenges = [1u64, 2, 3, 4, 5, 6, 7];
@@ -1037,14 +1152,14 @@ mod tests {
         let remote_ipp = (remote.ip(), remote.port());
         let local_addr = SocketAddr::from(("::3".parse::<IpAddr>()?, 3));
 
-        let mut nat = State::new(8, 8, Side::Client);
+        let mut nat = State::new(8, 8, Side::Client, Limits::default());
         nat.add_local_address(local_addr)?;
         nat.client_side_mut()?.add_remote_address(AddAddress {
             seq_no: 1u8.into(),
             ip: remote.ip(),
             port: remote.port(),
         })?;
-        nat.client_side_mut()?.initiate_nat_traversal_round(ipv6)?;
+        nat.client_side_mut()?.initiate_nat_traversal_round(ipv6, Instant::now())?;
 
         let challenges = [1u64, 2, 3, 4, 5, 6, 7];
         let delays = [
@@ -1070,6 +1185,99 @@ mod tests {
         ));
         assert_eq!(nat.retry_delay(initial_rtt), None);
 
+        Ok(())
+    }
+
+    /// Limits that refuse loopback and private IPv4 addresses, with a 5 s round interval.
+    fn screened() -> Limits {
+        let filter: AddressFilter = Arc::new(|addr: SocketAddr| match addr.ip() {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_private() && !v4.is_link_local(),
+            IpAddr::V6(v6) => !v6.is_loopback(),
+        });
+        Limits {
+            filter: Some(filter),
+            round_interval: Some(Duration::from_secs(5)),
+        }
+    }
+
+    fn reach_out(round: u32, ip: &str, port: u16) -> ReachOut {
+        ReachOut {
+            round: round.into(),
+            ip: ip.parse().unwrap(),
+            port,
+        }
+    }
+
+    #[test]
+    fn test_server_ignores_refused_reach_out() {
+        let mut state = ServerState::new(8, 8, screened());
+        let now = Instant::now();
+        for ip in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::ffff:192.168.1.1", "::1"] {
+            state.handle_reach_out(reach_out(1, ip, 9), true, now).unwrap();
+        }
+        assert!(state.next_probe_addr().is_none());
+        assert_eq!(state.current_round(), VarInt::from(0u8));
+        state.handle_reach_out(reach_out(1, "1.1.1.1", 9), true, now).unwrap();
+        assert!(state.next_probe_addr().is_some());
+        assert_eq!(state.current_round(), VarInt::from(1u8));
+    }
+
+    #[test]
+    fn test_server_paces_rounds() {
+        let mut state = ServerState::new(8, 8, screened());
+        let start = Instant::now();
+        let mut started = 0;
+        for round in 1..=100u32 {
+            let before = state.current_round();
+            state.handle_reach_out(reach_out(round, "1.1.1.1", 9), true, start).unwrap();
+            started += u32::from(state.current_round() > before);
+        }
+        assert_eq!(started, ROUND_BURST, "a burst, then nothing until the interval");
+        // A frame of the current round adds an address, up to the limit, without a round.
+        state.handle_reach_out(reach_out(2, "1.1.1.2", 9), true, start).unwrap();
+        assert_eq!(state.current_round(), VarInt::from(2u8));
+        let later = start + Duration::from_secs(5);
+        state.handle_reach_out(reach_out(101, "1.1.1.1", 9), true, later).unwrap();
+        assert_eq!(state.current_round(), VarInt::from(101u8));
+        state.handle_reach_out(reach_out(102, "1.1.1.1", 9), true, later).unwrap();
+        assert_eq!(state.current_round(), VarInt::from(101u8));
+    }
+
+    #[test]
+    fn test_client_screens_and_paces() -> TestResult {
+        let mut state = ClientState::new(8, 8, screened());
+        state.add_local_address("1.1.1.9:9".parse()?)?;
+        let refused = AddAddress::new(("10.0.0.1".parse()?, 9), 1u8.into());
+        assert_eq!(state.add_remote_address(refused)?, None);
+        let allowed = AddAddress::new(("1.1.1.1".parse()?, 9), 2u8.into());
+        assert!(state.add_remote_address(allowed)?.is_some());
+        // A refused address replaces the one held under its id.
+        let replaced = AddAddress::new(("127.0.0.1".parse()?, 9), 2u8.into());
+        assert_eq!(state.add_remote_address(replaced)?, None);
+        assert!(state.get_remote_nat_traversal_addresses().is_empty());
+        let allowed = AddAddress::new(("1.1.1.1".parse()?, 9), 3u8.into());
+        state.add_remote_address(allowed)?;
+        let now = Instant::now();
+        let (_, probed) = state.initiate_nat_traversal_round(false, now)?;
+        assert_eq!(probed, vec!["1.1.1.1:9".parse::<SocketAddr>()?]);
+        state.initiate_nat_traversal_round(false, now)?;
+        assert!(matches!(
+            state.initiate_nat_traversal_round(false, now),
+            Err(Error::TooSoon)
+        ));
+        // An address added mid-round waits for the next round.
+        let mid = AddAddress::new(("1.1.1.2".parse()?, 9), 4u8.into());
+        state.add_remote_address(mid)?;
+        while state.next_probe_addr().is_some() {
+            let addr = state.next_probe_addr().unwrap();
+            state.mark_probe_sent(addr, 1);
+        }
+        state.queue_retries(false);
+        assert!(!state.pending_probes.contains(&("1.1.1.2".parse()?, 9)));
+        assert!(state.pending_probes.contains(&("1.1.1.1".parse()?, 9)));
+        let later = now + Duration::from_secs(10);
+        let (_, probed) = state.initiate_nat_traversal_round(false, later)?;
+        assert_eq!(probed.len(), 2);
         Ok(())
     }
 }
