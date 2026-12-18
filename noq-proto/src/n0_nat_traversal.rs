@@ -39,15 +39,21 @@ pub(crate) const MAX_NAT_PROBE_ATTEMPTS: u8 = 9;
 /// stored or probed. See [`crate::TransportConfig::nat_traversal_address_filter`].
 pub type AddressFilter = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
-/// How many NAT traversal rounds may start at once before the interval applies.
+/// How many NAT traversal rounds a client may start at once before the interval applies.
 const ROUND_BURST: u32 = 2;
+
+/// How many rounds a server takes at once: one more than a client starts, so a client
+/// pacing itself by the same interval keeps its round when one of its REACH_OUT frames is
+/// retransmitted or arrives late, while the long-run bound stays one round per interval.
+const SERVER_ROUND_BURST: u32 = ROUND_BURST + 1;
 
 /// The local limits on NAT traversal, from [`crate::TransportConfig`].
 #[derive(Clone, Default)]
 pub(crate) struct Limits {
     /// Screens the addresses to probe; `None` allows all.
     pub(crate) filter: Option<AddressFilter>,
-    /// The least time between rounds, after a burst of [`ROUND_BURST`]; `None` for no limit.
+    /// The least time between rounds, after a burst of [`ROUND_BURST`] (a client) or
+    /// [`SERVER_ROUND_BURST`] (a server); `None` for no limit.
     pub(crate) round_interval: Option<Duration>,
 }
 
@@ -68,7 +74,7 @@ impl core::fmt::Debug for Limits {
     }
 }
 
-/// Paces the start of rounds: [`ROUND_BURST`] at once, then one per interval.
+/// Paces the start of rounds: a burst at once, then one per interval.
 ///
 /// A generic cell rate algorithm: `next` is when the bucket would be empty again.
 #[derive(Debug, Default)]
@@ -78,16 +84,24 @@ struct RoundPacer {
 
 impl RoundPacer {
     /// Whether a round may start at `now`; if so, counts it.
-    fn admit(&mut self, interval: Option<Duration>, now: Instant) -> bool {
+    ///
+    /// An interval so long that the arithmetic overflows refuses the round.
+    fn admit(&mut self, interval: Option<Duration>, burst: u32, now: Instant) -> bool {
         let Some(interval) = interval else {
             return true;
         };
         let next = self.next.map_or(now, |next| next.max(now));
-        if next > now + interval * (ROUND_BURST - 1) {
-            return false;
+        let latest = interval
+            .checked_mul(burst.saturating_sub(1))
+            .and_then(|tolerance| now.checked_add(tolerance));
+        let after = next.checked_add(interval);
+        match (latest, after) {
+            (Some(latest), Some(after)) if next <= latest => {
+                self.next = Some(after);
+                true
+            }
+            _ => false,
         }
-        self.next = Some(next + interval);
-        true
     }
 }
 
@@ -537,7 +551,7 @@ impl ClientState {
         if self.local_addresses.is_empty() {
             return Err(Error::NotEnoughAddresses);
         }
-        if !self.pacer.admit(self.limits.round_interval, now) {
+        if !self.pacer.admit(self.limits.round_interval, ROUND_BURST, now) {
             return Err(Error::TooSoon);
         }
 
@@ -883,8 +897,10 @@ impl ServerState {
     /// This might ignore the reach out frame if it belongs to an older round or if the
     /// frame contains an IPv6 address while the local socket is IPv4-only.
     ///
-    /// It also ignores an address the address filter refuses, and a frame that would start
-    /// a new round sooner than the round interval allows.
+    /// It also ignores round zero, an address the address filter refuses, and a frame that
+    /// would start a new round sooner than the round interval allows. Round zero is never a
+    /// round: a client's first round is 1, and the current round is zero only before any
+    /// round started, so a frame for round zero would queue probes that no round admitted.
     ///
     /// If a new round was started, the `NatTraversalProbeRetry` timer needs to be reset.
     pub(crate) fn handle_reach_out(
@@ -895,6 +911,10 @@ impl ServerState {
     ) -> Result<(), Error> {
         let ReachOut { round, ip, port } = reach_out;
 
+        if round == VarInt::from_u32(0) {
+            trace!("ignoring REACH_OUT for round zero");
+            return Ok(());
+        }
         if round < self.round {
             trace!(current_round=%self.round, "ignoring REACH_OUT for previous round");
             return Ok(());
@@ -910,7 +930,7 @@ impl ServerState {
         };
 
         if round > self.round {
-            if !self.pacer.admit(self.limits.round_interval, now) {
+            if !self.pacer.admit(self.limits.round_interval, SERVER_ROUND_BURST, now) {
                 trace!(%round, "ignoring REACH_OUT: a round started too recently");
                 return Ok(());
             }
@@ -1227,21 +1247,146 @@ mod tests {
     fn test_server_paces_rounds() {
         let mut state = ServerState::new(8, 8, screened());
         let start = Instant::now();
+        // Round zero starts nothing and queues nothing, so it cannot add to the burst.
+        state.handle_reach_out(reach_out(0, "1.1.1.1", 9), true, start).unwrap();
+        assert!(state.next_probe_addr().is_none());
+        assert_eq!(state.current_round(), VarInt::from(0u8));
         let mut started = 0;
         for round in 1..=100u32 {
             let before = state.current_round();
             state.handle_reach_out(reach_out(round, "1.1.1.1", 9), true, start).unwrap();
             started += u32::from(state.current_round() > before);
         }
-        assert_eq!(started, ROUND_BURST, "a burst, then nothing until the interval");
+        assert_eq!(started, SERVER_ROUND_BURST, "a burst, then nothing until the interval");
         // A frame of the current round adds an address, up to the limit, without a round.
-        state.handle_reach_out(reach_out(2, "1.1.1.2", 9), true, start).unwrap();
-        assert_eq!(state.current_round(), VarInt::from(2u8));
+        state.handle_reach_out(reach_out(3, "1.1.1.2", 9), true, start).unwrap();
+        assert_eq!(state.current_round(), VarInt::from(3u8));
         let later = start + Duration::from_secs(5);
         state.handle_reach_out(reach_out(101, "1.1.1.1", 9), true, later).unwrap();
         assert_eq!(state.current_round(), VarInt::from(101u8));
         state.handle_reach_out(reach_out(102, "1.1.1.1", 9), true, later).unwrap();
         assert_eq!(state.current_round(), VarInt::from(101u8));
+    }
+
+    /// A client pacing itself like the server (two rounds at once, then one per 5 s) whose
+    /// first two REACH_OUT frames arrive 300 ms late, as after a retransmission, while its
+    /// third arrives on time: the server's extra burst round takes it.
+    #[test]
+    fn test_server_takes_a_late_honest_round() {
+        let mut state = ServerState::new(8, 8, screened());
+        let sent = Instant::now();
+        let late = sent + Duration::from_millis(300);
+        reach(&mut state, 1, "1.1.1.1", late);
+        reach(&mut state, 2, "1.1.1.1", late);
+        reach(&mut state, 3, "1.1.1.1", sent + Duration::from_secs(5));
+        assert_eq!(state.current_round(), VarInt::from(3u8));
+        reach(&mut state, 4, "1.1.1.1", sent + Duration::from_secs(10));
+        assert_eq!(state.current_round(), VarInt::from(4u8));
+    }
+
+    #[test]
+    fn test_pacer_refuses_an_interval_that_overflows() {
+        let mut pacer = RoundPacer::default();
+        assert!(!pacer.admit(Some(Duration::MAX), ROUND_BURST, Instant::now()));
+        assert!(pacer.next.is_none());
+    }
+
+    /// The addresses queued to probe, sorted.
+    fn queued(state: &ServerState) -> Vec<IpPort> {
+        let mut queued: Vec<IpPort> = state.pending_probes.iter().copied().collect();
+        queued.sort();
+        queued
+    }
+
+    fn ip_port(ip: &str) -> IpPort {
+        (ip.parse().unwrap(), 9)
+    }
+
+    fn reach(state: &mut ServerState, round: u32, ip: &str, now: Instant) {
+        state.handle_reach_out(reach_out(round, ip, 9), true, now).unwrap();
+    }
+
+    #[test]
+    fn test_server_screens_every_frame_of_successive_rounds() {
+        let mut state = ServerState::new(8, 8, screened());
+        let start = Instant::now();
+        // Round 1, permitted and refused mixed: a refused first frame starts no round, and a
+        // refused frame in the active round is never queued.
+        reach(&mut state, 1, "10.0.0.1", start);
+        assert_eq!(state.current_round(), VarInt::from(0u8));
+        reach(&mut state, 1, "1.1.1.1", start);
+        reach(&mut state, 1, "127.0.0.1", start);
+        reach(&mut state, 1, "1.1.1.2", start);
+        reach(&mut state, 1, "169.254.169.254", start);
+        assert_eq!(state.current_round(), VarInt::from(1u8));
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.1"), ip_port("1.1.1.2")]);
+        // A refused higher round keeps the current queue.
+        reach(&mut state, 2, "192.168.1.1", start);
+        assert_eq!(state.current_round(), VarInt::from(1u8));
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.1"), ip_port("1.1.1.2")]);
+        // An admitted higher round clears it.
+        reach(&mut state, 2, "1.1.1.3", start);
+        assert_eq!(state.current_round(), VarInt::from(2u8));
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.3")]);
+        // The burst's last round; then a paced-out higher round keeps the queue, and the
+        // active round still screens every frame.
+        reach(&mut state, 3, "1.1.1.4", start);
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.4")]);
+        reach(&mut state, 4, "1.1.1.7", start);
+        assert_eq!(state.current_round(), VarInt::from(3u8));
+        reach(&mut state, 3, "10.0.0.2", start);
+        reach(&mut state, 3, "1.1.1.5", start);
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.4"), ip_port("1.1.1.5")]);
+        // After the interval, a refused first frame still keeps the queue; a permitted one
+        // starts the round and clears it, and the round goes on screening.
+        let later = start + Duration::from_secs(5);
+        reach(&mut state, 4, "127.0.0.1", later);
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.4"), ip_port("1.1.1.5")]);
+        reach(&mut state, 4, "1.1.1.6", later);
+        reach(&mut state, 4, "10.0.0.3", later);
+        assert_eq!(state.current_round(), VarInt::from(4u8));
+        assert_eq!(queued(&state), vec![ip_port("1.1.1.6")]);
+        assert!(state.remotes.keys().all(|remote| *remote == ip_port("1.1.1.6")));
+    }
+
+    /// Limits like a private opt-in: private IPv4 allowed, loopback refused, and every IPv6
+    /// address refused, so an IPv4-mapped address passes only if the filter sees it as IPv4.
+    fn private_opt_in() -> Limits {
+        let filter: AddressFilter = Arc::new(|addr: SocketAddr| match addr.ip() {
+            IpAddr::V4(v4) => !v4.is_loopback(),
+            IpAddr::V6(_) => false,
+        });
+        Limits {
+            filter: Some(filter),
+            round_interval: Some(Duration::from_secs(5)),
+        }
+    }
+
+    fn canonical(addr: SocketAddr) -> SocketAddr {
+        SocketAddr::new(addr.ip().to_canonical(), addr.port())
+    }
+
+    #[test]
+    fn test_mapped_addresses_reach_the_filter_as_ipv4() -> TestResult {
+        let now = Instant::now();
+        let mut server = ServerState::new(8, 8, private_opt_in());
+        reach(&mut server, 1, "::ffff:192.168.1.1", now);
+        reach(&mut server, 1, "::ffff:127.0.0.1", now);
+        assert_eq!(server.current_round(), VarInt::from(1u8));
+        let queued: Vec<SocketAddr> = queued(&server).into_iter().map(SocketAddr::from).collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(canonical(queued[0]), "192.168.1.1:9".parse()?);
+
+        let mut client = ClientState::new(8, 8, private_opt_in());
+        client.add_local_address("1.1.1.9:9".parse()?)?;
+        let private = AddAddress::new(("::ffff:10.0.0.1".parse()?, 9), 1u8.into());
+        assert!(client.add_remote_address(private)?.is_some());
+        let loopback = AddAddress::new(("::ffff:127.0.0.1".parse()?, 9), 2u8.into());
+        assert_eq!(client.add_remote_address(loopback)?, None);
+        let (_, probed) = client.initiate_nat_traversal_round(false, now)?;
+        assert_eq!(probed.len(), 1);
+        assert_eq!(canonical(probed[0]), "10.0.0.1:9".parse()?);
+        Ok(())
     }
 
     #[test]
