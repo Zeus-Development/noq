@@ -1298,8 +1298,9 @@ mod tests {
         queued
     }
 
+    /// `ip` on port 9 as a dual-stack server holds it (IPv4 as IPv4-mapped IPv6).
     fn ip_port(ip: &str) -> IpPort {
-        (ip.parse().unwrap(), 9)
+        (map_to_local_socket_family(ip.parse().unwrap(), true).unwrap(), 9)
     }
 
     fn reach(state: &mut ServerState, round: u32, ip: &str, now: Instant) {
