@@ -1,5 +1,5 @@
-> **About this fork.** Branch `knot-3341-candidate-filter` carries a small
-> patch on top of the upstream release tag `noq-proto-v1.3.0`: `noq-proto` screens NAT-traversal addresses (the client's remote candidates and the server's REACH_OUT addresses) with a caller-given filter and paces traversal rounds per connection. It exists until an
+> **About this fork.** Branch `knot-4302-1.6.0` carries a small
+> patch on top of the upstream release tag `noq-proto-v1.6.0`: `noq-proto` screens NAT-traversal addresses (the client's remote candidates and the server's REACH_OUT addresses) with a caller-given filter and paces traversal rounds per connection. It exists until an
 > upstream release has the same screening; see
 > <https://github.com/n0-computer/iroh/issues/4735>. Use it pinned by full
 > commit id. The default branch is upstream's, unchanged.

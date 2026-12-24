@@ -507,11 +507,14 @@ impl TransportConfig {
 
     /// Sets the least time between two nat traversal rounds on a connection
     ///
-    /// Two rounds may start at once, then one per interval, on either side: a client's
-    /// `initiate_nat_traversal_round` fails with `TooSoon`, and a server ignores REACH_OUT
-    /// frames that would start a round early. With an interval, an address the server
-    /// advertises mid-round joins the next round, so neither peer can re-arm probes at the
-    /// rate of its own frames. `None`, the default, sets no limit.
+    /// A client may start two rounds at once and a server takes three, one more so that a
+    /// client's late or retransmitted REACH_OUT keeps its round; then one round per interval
+    /// on either side. Beyond that a client's `initiate_nat_traversal_round` fails with
+    /// `TooSoon`, and a server ignores REACH_OUT frames that would start a round early.
+    ///
+    /// With an interval, an address the server advertises mid-round joins the next round, so
+    /// neither peer can re-arm probes at the rate of its own frames. `None`, the default, sets
+    /// no limit.
     pub fn nat_traversal_round_interval(&mut self, interval: Option<Duration>) -> &mut Self {
         self.nat_traversal_limits.round_interval = interval;
         self

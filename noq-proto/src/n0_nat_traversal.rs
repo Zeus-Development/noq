@@ -1022,7 +1022,7 @@ pub(crate) fn map_to_local_socket_family(address: IpAddr, ipv6: bool) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use std::dbg;
+    use std::{dbg, vec};
 
     use testresult::TestResult;
 
