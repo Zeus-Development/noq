@@ -2471,8 +2471,16 @@ impl Connection {
     /// It is most efficient to call this immediately after the system clock reaches the latest
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
+    ///
+    /// Each timer fires at most once per call. One that is due again at once, such as loss
+    /// detection after the clock jumped ahead, fires on the next call, once what the first
+    /// firing queued could be sent.
     pub fn handle_timeout(&mut self, now: Instant) {
-        while let Some((timer, _time)) = self.timers.expire_before(now, &self.qlog) {
+        let mut last = None;
+        // Always a later timer than the last one, or this may never end: the loss detection
+        // deadline counts from the last packet sent, and nothing is sent in here.
+        while let Some((timer, _time)) = self.timers.expire_after(last, now, &self.qlog) {
+            last = Some(timer);
             let span = match timer {
                 Timer::Conn(timer) => trace_span!("timeout", scope = "conn", ?timer),
                 Timer::PerPath(path_id, timer) => {

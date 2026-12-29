@@ -91,7 +91,7 @@ impl PathTimer {
 
 /// Keeps track of the nearest timeout for each `Timer`
 ///
-/// The [`TimerTable`] is advanced with [`TimerTable::expire_before`].
+/// The [`TimerTable`] is advanced with [`TimerTable::expire_after`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimerTable {
     generic: [Option<Instant>; ConnTimer::VALUES.len()],
@@ -179,7 +179,6 @@ where
         self.heap.as_mut().and_then(|h| h.get_mut(key))
     }
 
-    #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         let a = self
             .stack
@@ -195,6 +194,7 @@ where
         a.chain(b)
     }
 
+    #[cfg(test)]
     fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
         let a = self
             .stack
@@ -249,19 +249,6 @@ impl PathTimerTable {
 
     fn stop(&mut self, timer: PathTimer) {
         self.timers[timer as usize] = None;
-    }
-
-    /// Remove the next timer up until `now`, including it
-    fn expire_before(&mut self, now: Instant) -> Option<(PathTimer, Instant)> {
-        for timer in PathTimer::VALUES {
-            if self.timers[timer as usize].is_some()
-                && self.timers[timer as usize].expect("checked") <= now
-            {
-                return self.timers[timer as usize].take().map(|time| (timer, time));
-            }
-        }
-
-        None
     }
 }
 
@@ -351,42 +338,53 @@ impl TimerTable {
         }
     }
 
-    /// Remove the next timer up until `now`, including it
-    pub(super) fn expire_before(
+    /// Removes the first timer after `last` that is due at `now`, and returns it.
+    ///
+    /// Timers come in the order of [`Timer`]: the connection's, then each path's. A caller
+    /// that passes the timer it got before gets each timer at most once, even one set again
+    /// at or before `now` meanwhile.
+    pub(super) fn expire_after(
         &mut self,
+        last: Option<Timer>,
         now: Instant,
         qlog: &QlogSink,
     ) -> Option<(Timer, Instant)> {
-        let (timer, instant) = self.expire_before_inner(now)?;
-        qlog.with_time(now).emit_timer_expire(timer);
-        Some((timer, instant))
-    }
-
-    fn expire_before_inner(&mut self, now: Instant) -> Option<(Timer, Instant)> {
         // TODO: this is currently linear in the number of paths
-
-        for timer in ConnTimer::VALUES {
-            if self.generic[timer as usize].is_some()
-                && self.generic[timer as usize].expect("checked") <= now
-            {
-                return self.generic[timer as usize]
-                    .take()
-                    .map(|time| (Timer::Conn(timer), time));
-            }
-        }
-
-        let mut res = None;
-        for (PathIdKey(path_id), timers) in self.path_timers.iter_mut() {
-            if let Some((timer, time)) = timers.expire_before(now) {
-                res = Some((Timer::PerPath(*path_id, timer), time));
-                break;
-            }
-        }
 
         // clear out old timers
         self.path_timers
             .retain(|_path_id, timers| timers.timers.iter().any(|t| t.is_some()));
-        res
+
+        let conn =
+            ConnTimer::VALUES.map(|timer| (Timer::Conn(timer), self.generic[timer as usize]));
+        let paths = self
+            .path_timers
+            .iter()
+            .flat_map(|(PathIdKey(path_id), timers)| {
+                PathTimer::VALUES.map(|timer| {
+                    (
+                        Timer::PerPath(*path_id, timer),
+                        timers.timers[timer as usize],
+                    )
+                })
+            });
+        let (timer, time) = conn
+            .into_iter()
+            .chain(paths)
+            .filter_map(|(timer, time)| Some((timer, time.filter(|time| *time <= now)?)))
+            .filter(|(timer, _)| last.is_none_or(|last| *timer > last))
+            .min()?;
+
+        match timer {
+            Timer::Conn(timer) => self.generic[timer as usize] = None,
+            Timer::PerPath(path_id, timer) => {
+                if let Some(timers) = self.path_timers.get_mut(&PathIdKey(path_id)) {
+                    timers.stop(timer);
+                }
+            }
+        }
+        qlog.with_time(now).emit_timer_expire(timer);
+        Some((timer, time))
     }
 
     pub(super) fn reset(&mut self) {
@@ -444,15 +442,53 @@ mod tests {
         );
 
         assert_eq!(timers.peek(), Some(now - 3 * sec));
+        let (idle, close) = (Timer::Conn(ConnTimer::Idle), Timer::Conn(ConnTimer::Close));
+        let qlog = QlogSink::default();
         assert_eq!(
-            timers.expire_before(now, &QlogSink::default()),
-            Some((Timer::Conn(ConnTimer::Idle), now - 3 * sec))
+            timers.expire_after(None, now, &qlog),
+            Some((idle, now - 3 * sec))
         );
         assert_eq!(
-            timers.expire_before(now, &QlogSink::default()),
-            Some((Timer::Conn(ConnTimer::Close), now - 2 * sec))
+            timers.expire_after(Some(idle), now, &qlog),
+            Some((close, now - 2 * sec))
         );
-        assert_eq!(timers.expire_before(now, &QlogSink::default()), None);
+        assert_eq!(timers.expire_after(Some(close), now, &qlog), None);
+    }
+
+    /// Within one pass a timer comes once, though it is set again in the past, and one
+    /// stopped or moved meanwhile does not come.
+    #[test]
+    fn a_pass_gives_each_timer_once() {
+        let mut timers = TimerTable::default();
+        let qlog = QlogSink::default();
+        let now = Instant::now() + Duration::from_secs(10);
+        let past = now - Duration::from_secs(1);
+        let path = |id, timer| Timer::PerPath(PathId(id), timer);
+        let loss = path(0, PathTimer::LossDetection);
+        let (stopped, moved) = (path(0, PathTimer::PathIdle), path(1, PathTimer::Pacing));
+        // Set in another order than they come; path 9 lies on the heap.
+        let paths = [9, 1, 5, 0, 3].map(|id| path(id, PathTimer::MaxAckDelay));
+        for timer in paths.into_iter().chain([moved, stopped, loss]) {
+            timers.set(timer, past, qlog.with_time(now));
+        }
+
+        let (mut last, mut came) = (None, Vec::new());
+        while let Some((timer, _)) = timers.expire_after(last, now, &qlog) {
+            last = Some(timer);
+            came.push(timer);
+            if timer == loss {
+                timers.set(loss, past, qlog.with_time(now));
+                timers.stop(stopped, qlog.with_time(now));
+                timers.set(moved, now + Duration::from_secs(1), qlog.with_time(now));
+            }
+            assert!(came.len() < 20, "no end: {came:?}");
+        }
+
+        let acks = [0, 1, 3, 5, 9].map(|id| path(id, PathTimer::MaxAckDelay));
+        let expected: Vec<_> = [loss].into_iter().chain(acks).collect();
+        assert_eq!(came, expected);
+        assert_eq!(timers.expire_after(None, now, &qlog), Some((loss, past)));
+        assert_eq!(timers.values(), vec![(moved, now + Duration::from_secs(1))]);
     }
 
     #[test]
