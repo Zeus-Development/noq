@@ -153,8 +153,15 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
+        // Peers must not send more than the limit this endpoint advertises, but the receive buffer
+        // of a caller that takes several datagrams at once has room for more. What nobody reads
+        // is bounded by the number of packets, so their size needs a bound too (Knot #4383).
+        if datagram_len as u64 > self.config.get_max_udp_payload_size() {
+            trace!(datagram_len, "dropping datagram over max_udp_payload_size");
+            return None;
+        }
+        // Partially decode packet or short-circuit if unable
         let mut event = match PartialDecode::new(
             data,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),

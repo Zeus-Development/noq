@@ -100,6 +100,30 @@ fn version_negotiate_server() {
     }));
 }
 
+/// A datagram of the size the endpoint advertises is answered, one byte more is dropped.
+#[test]
+fn datagram_over_max_udp_payload_size_is_dropped() {
+    let _guard = subscribe();
+    let mut config = EndpointConfig::default();
+    config.max_udp_payload_size(1300).unwrap();
+    let server_config = Some(Arc::new(server_config()));
+    let mut server = Endpoint::new(Arc::new(config), server_config, true);
+    let mut answered = |len| {
+        let network_path = FourTuple {
+            remote: "[::2]:7890".parse().unwrap(),
+            local_ip: None,
+        };
+        // Long-header packet with reserved version number
+        let mut packet = hex!("80 0a1a2a3a 04 00000000 04 00000000 00").to_vec();
+        packet.resize(len, 0);
+        server
+            .handle(Instant::now(), network_path, None, packet[..].into(), &mut Vec::new())
+            .is_some()
+    };
+    assert!(answered(1300));
+    assert!(!answered(1301));
+}
+
 #[test]
 fn version_negotiate_client() {
     let _guard = subscribe();
