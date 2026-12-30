@@ -4252,7 +4252,10 @@ impl Connection {
                 &[self.version],
                 self.endpoint_config.grease_quic_bit,
             ) {
-                Ok((partial_decode, rest)) => {
+                Ok((mut partial_decode, rest)) => {
+                    // Copied here and not where the rest is split off: a datagram of many tiny
+                    // packets would copy its tail once for each of them.
+                    partial_decode.detach();
                     remaining = rest;
                     self.handle_decode(now, network_path, path_id, ecn, partial_decode);
                 }

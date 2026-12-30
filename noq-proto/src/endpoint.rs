@@ -161,14 +161,18 @@ impl Endpoint {
             &self.config.supported_versions,
             self.config.grease_quic_bit,
         ) {
-            Ok((first_decode, remaining)) => DatagramConnectionEvent {
-                now,
-                network_path,
-                path_id: PathId::ZERO, // Corrected later for existing paths
-                ecn,
-                first_decode,
-                remaining,
-            },
+            Ok((mut first_decode, remaining)) => {
+                // Neither part may keep the caller's receive batch alive, nor the other part.
+                first_decode.detach();
+                DatagramConnectionEvent {
+                    now,
+                    network_path,
+                    path_id: PathId::ZERO, // Corrected later for existing paths
+                    ecn,
+                    first_decode,
+                    remaining: remaining.map(|rest| BytesMut::from(&rest[..])),
+                }
+            }
             Err(PacketDecodeError::UnsupportedVersion {
                 src_cid,
                 dst_cid,

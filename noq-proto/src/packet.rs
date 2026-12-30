@@ -62,6 +62,16 @@ impl PartialDecode {
         }
     }
 
+    /// Copies the packet into an allocation of its own, of its own size
+    ///
+    /// It is decoded from a slice of what it arrived in: a datagram, itself a slice of a whole
+    /// receive batch. A connection keeps slices of the packet, such as a stream fragment or a
+    /// datagram nobody reads, and each would keep all of that alive (Knot #4383).
+    pub(crate) fn detach(&mut self) {
+        let packet = self.buf.get_mut();
+        *packet = BytesMut::from(&packet[..]);
+    }
+
     /// The underlying partially-decoded packet data
     pub(crate) fn data(&self) -> &[u8] {
         self.buf.get_ref()
